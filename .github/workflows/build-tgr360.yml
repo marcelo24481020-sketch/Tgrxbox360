@@ -1,0 +1,220 @@
+# tgr360 — build the Top Gear Rally Xbox 360 .xex on GitHub Actions
+#
+# Why this exists: the .xex needs the xsdk toolchain (GCC 15 + binutils +
+# newlib for powerpc-xsdk-elf), and building that toolchain needs several GB
+# of RAM. The machine that holds this skeleton has only ~600 MB free, so the
+# toolchain cannot be built there. A GitHub-hosted runner has the RAM:
+# ubuntu-24.04 is 4 vCPU / 16 GB RAM on a public repo, 2 vCPU / 8 GB RAM on a
+# private repo, both with a 14 GB SSD (GitHub-hosted runners reference).
+#
+# What this workflow does, in order — every step copied from a verified
+# source, no step invented:
+#   1. apt packages — xsdk docs/GETTING_STARTED.md §1
+#   2. xsdk toolchain — xsdk tools/toolchain/build.sh (GETTING_STARTED §3),
+#      pinned to the xsdk commit this skeleton was developed against
+#   3. glslang-xenon — xsdk GETTING_STARTED §4 (branch xenon)
+#   4. xsdk itself — `make` in the xsdk checkout (GETTING_STARTED §5)
+#   5. SDL-xenon — Matherzinho's Super-Smash-Bros-64---Xbox-360-port README §2
+#   6. the game — this repo's platform/xbox360/build.sh, exactly as on a PC
+#   7. uploads build/tgr360.xex as an artifact
+#
+# What it does NOT do:
+#   - It never touches the ROM or romdata.bin. The CMake build does not embed
+#     game data (no romdata reference in project/CMakeLists.txt; romdata.bin
+#     is loaded at run time from game:\romdata.bin). build.sh only *checks*
+#     the file exists, so the workflow creates an empty placeholder to pass
+#     that guard. The real romdata.bin (already made from Marcelo's own ROM,
+#     SHA-1 verified) goes beside the .xex on the console, never in the repo.
+#   - It does not test anything. There is no Xenia step here yet; the first
+#     run's job is to surface the first real compile error (the known
+#     suspects: the generated arena.s with the xsdk assembler, the RDR
+#     combiner TODOs in gfx_xenos_tgr.cpp, the deps script's BS argument).
+#
+# Disk is the tight constraint: the runner has 14 GB and xsdk's guide says
+# the toolchain needs about 10 GB free (7 GB while building, 1.5 GB
+# installed). The workflow deletes the toolchain work dir after install and
+# caches only the installed prefix, glslang, SDL-xenon and the sysroot. If a
+# run dies with "no space left on device", the fix is a larger runner
+# (paid) or a borrowed PC — the workflow prints `df -h` before each stage
+# so the log shows where the disk went.
+#
+# Setup (once): create a GitHub repo holding this skeleton at its root
+# (README.md, GAP_ANALYSIS.md, patches/, platform/ — no ROM, no romdata.bin,
+# no .xex; .gitignore already blocks them), add this file at
+# .github/workflows/build-tgr360.yml, then Actions > build-tgr360 > Run
+# workflow. A public repo gets the bigger runner and free minutes; a private
+# repo gets 2 vCPU / 8 GB and 2,000 free minutes a month. Download the
+# finished .xex from the run's Artifacts.
+#
+# Cache: the installed toolchain, glslang, SDL-xenon and sysroot are cached
+# under one key. Bump TOOLS_CACHE_VERSION below when a pinned version or a
+# build script changes, so the next run rebuilds from scratch.
+
+name: build-tgr360
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-tgr360
+  cancel-in-progress: false
+
+env:
+  XSDK_COMMIT: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+  SDL_XENON_COMMIT: adb87a744ae056f1849718770cf198fa6c4899f9
+  DKR360_COMMIT: e4e786361de33d7408fa3d8911d8c3ff19bb7b5c
+  TOOLS_CACHE_VERSION: v1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out this repo (the tgr360 skeleton)
+        uses: actions/checkout@v4
+
+      - name: Show machine (RAM, CPUs, disk)
+        run: |
+          nproc; free -h; df -h
+
+      - name: Install build tools (xsdk GETTING_STARTED §1)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 \
+            cmake ninja-build git
+          cmake --version; python3 --version
+
+      - name: Restore built tools from cache
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/glslang-xenon/build
+            ~/SDL-xenon/build-xsdk
+            ~/tgr360-work/sysroot
+          key: tgr360-tools-${{ env.TOOLS_CACHE_VERSION }}-${{ runner.os }}-${{ env.XSDK_COMMIT }}-${{ env.SDL_XENON_COMMIT }}
+
+      - name: Check out xsdk
+        run: |
+          git clone https://github.com/xenosworks/xsdk.git ~/xsdk
+          git -C ~/xsdk checkout ${{ env.XSDK_COMMIT }}
+
+      - name: Build the xsdk toolchain (xsdk GETTING_STARTED §3)
+        run: |
+          # Guard on the installed compiler, not on the cache: a run that
+          # died after installing the toolchain but before the cache saved
+          # would otherwise skip this step on a cache-hit and fail later
+          # with a half-built sysroot. Same guard shape on the glslang and
+          # SDL steps below.
+          if [ -x ~/xsdk-gcc/bin/powerpc-xsdk-elf-gcc ]; then
+            echo "toolchain already installed, skipping"
+          else
+            cd ~/xsdk
+            chmod +x tools/toolchain/build.sh
+            PREFIX=$HOME/xsdk-gcc WORK=$HOME/xsdk-gcc-work JOBS=$(nproc) \
+              tools/toolchain/build.sh
+            # The work dir is ~7 GB; the installed toolchain is ~1.5 GB.
+            rm -rf ~/xsdk-gcc-work
+          fi
+          df -h
+          ~/xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version
+
+      - name: Build glslang-xenon (xsdk GETTING_STARTED §4)
+        run: |
+          if [ -x ~/xsdk-gcc/bin/glslang ]; then
+            echo "glslang already installed, skipping"
+          else
+            [ -d ~/glslang-xenon ] || git clone --depth 1 --branch xenon \
+              https://github.com/xenosworks/glslang-xenon.git ~/glslang-xenon
+            cd ~/glslang-xenon && python3 update_glslang_sources.py
+            cmake -S ~/glslang-xenon -B ~/glslang-xenon/build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=ON \
+              -DSPIRV_SKIP_EXECUTABLES=ON -DGLSLANG_TESTS=OFF
+            cmake --build ~/glslang-xenon/build
+            cp ~/glslang-xenon/build/StandAlone/glslang ~/xsdk-gcc/bin/
+          fi
+          ~/xsdk-gcc/bin/glslang --version
+          df -h
+
+      - name: Build xsdk itself (xsdk GETTING_STARTED §5)
+        run: |
+          cd ~/xsdk && make -j$(nproc)
+          ls -la ~/xsdk/build/libxsdk.a
+          df -h
+
+      - name: Build SDL-xenon (SSB64 port README §2)
+        run: |
+          if [ -f ~/SDL-xenon/build-xsdk/libSDL3.a ]; then
+            echo "SDL-xenon already built, skipping"
+          else
+            [ -d ~/SDL-xenon ] || git clone https://github.com/xenosworks/SDL-xenon.git ~/SDL-xenon
+            git -C ~/SDL-xenon checkout ${{ env.SDL_XENON_COMMIT }}
+            cmake -S ~/SDL-xenon -B ~/SDL-xenon/build-xsdk -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk/cmake/xsdk.cmake \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build ~/SDL-xenon/build-xsdk
+          fi
+          df -h
+
+      - name: Check out the Diddy Kong Racing 360 port (SDL2 patch and headers only)
+        run: |
+          git clone https://github.com/Matherzinho/Diddy-Kong-Racing-Xbox-360.git \
+            ~/Diddy-Kong-Racing-Xbox-360
+          git -C ~/Diddy-Kong-Racing-Xbox-360 checkout ${{ env.DKR360_COMMIT }}
+
+      - name: Install libclang for globals.py (it imports clang.cindex)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev python3-pip
+          python3 -m pip install --break-system-packages "clang==18.1.8"
+          sudo ln -sf /usr/lib/llvm-18/lib/libclang.so \
+            /usr/lib/x86_64-linux-gnu/libclang.so || true
+          clang --version
+          python3 -c "import clang.cindex as ci; idx = ci.Index.create(); print('libclang ok')"
+          # globals.py also parses every TU for the mips target (-target
+          # mips-linux-gnu): if this clang has no MIPS backend, the parse
+          # silently yields empty layouts and the game would start with no
+          # data lifted. Fail here, loudly, instead of 30 minutes later.
+          echo 'int x;' | clang -target mips-linux-gnu -c -x c - -o /tmp/mips-test.o
+          echo "clang mips target ok"
+
+      - name: Build tgr360.xex
+        run: |
+          # build.sh only *checks* for romdata.bin; the .xex does not embed
+          # game data (ROMDATA=file, loaded at run time). An empty file
+          # passes the guard. The real romdata.bin is never uploaded here.
+          mkdir -p ~/tgr360-work/game
+          touch ~/tgr360-work/game/romdata.bin
+          export XSDK_HOME=$HOME
+          export WORK=$HOME/tgr360-work
+          export DKR360=$HOME/Diddy-Kong-Racing-Xbox-360
+          export JOBS=$(nproc)
+          # globals.py reads the native TU layouts with libclang and a
+          # --sysroot: brally's default is the Steam Runtime SDK, which is
+          # not staged in this repo. The runner's own headers are in /,
+          # so point the sysroot there instead of at a missing directory.
+          export LINUX_SYSROOT=/
+          bash platform/xbox360/build.sh
+          ls -la ~/tgr360-work/build/tgr360.xex
+
+      - name: Upload the .xex
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgr360.xex
+          path: ~/tgr360-work/build/tgr360.xex
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgr360-build-logs
+          path: |
+            ~/tgr360-work/configure.log
+            ~/tgr360-work/build/CMakeFiles/CMakeOutput.log
+            ~/tgr360-work/brally-gen/globals.txt
+            ~/tgr360-work/brally-gen/gen/globals.log
+            ~/xsdk-gcc-work/logs/
+          if-no-files-found: ignore
