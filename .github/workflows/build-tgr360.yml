@@ -106,6 +106,7 @@ jobs:
         if: steps.tools-cache.outputs.cache-hit != 'true'
         run: |
           cd ~/xsdk
+          chmod +x tools/toolchain/build.sh
           PREFIX=$HOME/xsdk-gcc WORK=$HOME/xsdk-gcc-work JOBS=$(nproc) \
             tools/toolchain/build.sh
           # The work dir is ~7 GB; the installed toolchain is ~1.5 GB.
