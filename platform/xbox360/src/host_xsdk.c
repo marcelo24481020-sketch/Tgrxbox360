@@ -114,7 +114,10 @@ uintptr_t host_thread_self(void) { return (uintptr_t)pthread_self(); }
 void host_thread_interactive(void) { /* TODO: xsdk thread priority/affinity for the pacing thread */ }
 
 /* ---- files ------------------------------------------------------------------ */
-struct host_dir { DIR *d; };
+struct host_dir {
+	DIR *d;
+	char path[512];
+};
 host_dir *host_dir_open(const char *path)
 {
 	host_dir *d = malloc(sizeof *d);
@@ -123,17 +126,22 @@ host_dir *host_dir_open(const char *path)
 		free(d);
 		return NULL;
 	}
+	snprintf(d->path, sizeof d->path, "%s", path ? path : "");
 	return d;
 }
 const char *host_dir_next(host_dir *d, int *is_dir, uint64_t *size)
 {
 	struct dirent *e = readdir(d->d);
 	struct stat st;
+	char full[1024];
 	if (!e)
 		return NULL;
 	*is_dir = e->d_type == DT_DIR;
 	*size = 0;
-	if (stat(e->d_name, &st) == 0)
+	/* stat the entry by its full path, not its bare name: the bare name
+	 * only resolves when the process happens to sit in that directory. */
+	snprintf(full, sizeof full, "%s/%s", d->path, e->d_name);
+	if (stat(full, &st) == 0)
 		*size = (uint64_t)st.st_size;
 	return e->d_name;
 }

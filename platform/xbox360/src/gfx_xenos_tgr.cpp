@@ -19,8 +19,6 @@
 //     fog_blend and alpha_compare fall back and log once per new combiner.
 //   - rdr_rect: drawn as two triangles through the same path (fill/copy
 //     modes need their own path — see TODO in RdrRect).
-//   - texture storage creation: AllocTextureStorage allocates pool memory;
-//     filling in the XsdkTexture fields is a TODO — see the function.
 //   - orientation: the vertex shader flips Y (N64 clip space is Y-up);
 //     confirm on the first Xenia capture.
 
@@ -69,6 +67,7 @@ struct XenosTexture {
 	uint32_t addressV = 0;
 	XsdkSamplerState sampler = {};
 	bool samplerDirty = true;
+	int samplerFilter = -1; // RDR filter the sampler was built for (0 point, 1 bilinear)
 };
 
 struct UiVertex {
@@ -93,10 +92,22 @@ struct X {
 	uint32_t fbW = 320, fbH = 240;
 	float fps = 0.0f;
 	bool gpuHung = false;
-	XsdkBuiltShader vertex = {};
-	XsdkBuiltShader pixel = {};
-	XsdkBuiltShader uiVertex = {};
-	XsdkBuiltShader uiPixel = {};
+	// Loaded shaders (XsdkShader), NOT the built containers: a built
+	// shader (XsdkBuiltShader, tgr360_shaders.h) is only the container;
+	// xsdk_shader_load turns it into a shader the GPU can run, and
+	// xsdk_shader_set_vertex_layout patches its fetches for TgrVtx.
+	// (An earlier version kept XsdkBuiltShader here and passed it to
+	// xsdk_gpu_set_shaders, which takes const XsdkShader*: a compile
+	// error. DKR loads its shaders this way in XenosInit.)
+	XsdkShader vertex = {};
+	XsdkShader pixel = {};
+	XsdkShader uiVertex = {};
+	XsdkShader uiPixel = {};
+	XsdkBlendState blendOff = {};
+	XsdkBlendState blendAlpha = {};
+	XsdkBlendState blendAdd = {};
+	XsdkBlendState colorNone = {};
+	int lastBlend = -1; // RDR_BLEND_* as last set, -1 none (set_target resets it)
 	XsdkTexture whiteTexture = {};
 	std::map<int, XenosTexture> textures;
 	int nextTexture = 1;
@@ -132,21 +143,40 @@ static void *VertexSpace(uint32_t bytes, uint32_t *addr)
 }
 
 // --- textures -------------------------------------------------------------------
-// TODO: fill in the XsdkTexture fields from the pool allocation — see
-// CreateTextureStorage in dkr360's gfx_xenos.cpp for the shape. Until that
-// is done, textures upload into pool memory but the GPU-side descriptor is
-// incomplete, so textured draws will show the white texture.
+// DKR's CreateTextureStorage shape: xsdk_texture_init works out the layout
+// (tiled: size_bytes is bigger than w*h*4, the tiles pad to 32x32) and
+// xsdk_texture_attach puts the texels at GPU memory. The earlier version
+// left t.texture zeroed (a TODO) and uploaded into it anyway, so every
+// textured draw read the white texture.
+static void ApplySampler(XenosTexture &t, int filter)
+{
+	XsdkSampler s = {};
+	s.mag_filter = filter != 0 ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
+	s.min_filter = s.mag_filter;
+	s.mip_filter = XSDK_FILTER_POINT;
+	s.address_u = t.addressU;
+	s.address_v = t.addressV;
+	xsdk_texture_sampler_state(&t.sampler, &s);
+	t.samplerFilter = filter;
+	t.samplerDirty = false;
+}
+
 static bool AllocTextureStorage(XenosTexture &t, uint32_t w, uint32_t h)
 {
-	uint32_t bytes = w * h * 4;
-	void *mem = PoolAlloc(bytes, kTextureAlign);
+	XsdkTexture tex = {};
+	if (!NT_SUCCESS(xsdk_texture_init(&tex, XSDK_FORMAT_R8G8B8A8, w, h, 1, true)))
+		return false;
+	void *mem = PoolAlloc(tex.size_bytes, kTextureAlign);
 	if (!mem)
 		return false;
+	xsdk_texture_attach(&tex, (volatile uint32_t *)mem);
+	t.texture = tex;
 	t.memory = (volatile uint32_t *)mem;
-	t.bytes = bytes;
+	t.bytes = tex.size_bytes;
 	t.width = (uint16_t)w;
 	t.height = (uint16_t)h;
-	// TODO(tgr360): t.texture = ... from mem (address/size/format) ...
+	t.samplerDirty = true;
+	t.samplerFilter = -1;
 	return true;
 }
 
@@ -161,10 +191,10 @@ static int UploadTexture(const uint8_t *rgba, int w, int h)
 		return 0;
 	}
 	xsdk_texture_upload(&t.texture, 0, rgba, (uint32_t)w * 4);
-	xsdk_gpu_invalidate((uint32_t)(uintptr_t)t.memory, t.bytes);
+	xsdk_gpu_invalidate(t.texture.address, t.bytes);
 	t.linear = true;
 	t.addressU = t.addressV = XSDK_ADDRESS_CLAMP;
-	t.samplerDirty = true;
+	ApplySampler(t, 1); // bilinear until a draw asks for point
 	return id;
 }
 
@@ -256,17 +286,42 @@ static void PushState(const RdrState *st)
 		push.tile[i].cl[2] = t.clamp_w;
 		push.tile[i].cl[3] = t.clamp_h;
 	}
-	xsdk_gpu_set_vertex_constants(0, &push, sizeof(push) / 16);
-	xsdk_built_shader_set_literals(&rcp_vert);
-	xsdk_built_shader_set_literals(&rcp_frag);
+	xsdk_gpu_set_vertex_constants(0, (const float *)&push, sizeof(push) / 16);
+	// The pixel shader is the one that reads the combiner: the same
+	// block has to be set on the pixel constants too, at the register
+	// the shader compiler put it (build_shaders.py's RCP_FRAG_PUSH —
+	// the earlier version only set the vertex constants, so the pixel
+	// shader read zeros). The vertex shader declares the block but
+	// never reads it, so its constants at register 0 are harmless.
+	// RcpPush is 320 bytes = 20 float-constant registers.
+	static_assert(RCP_FRAG_PUSH_REGISTERS == 20, "RcpPush must be 20 registers");
+	xsdk_gpu_set_pixel_constants(RCP_FRAG_PUSH, (const float *)&push, RCP_FRAG_PUSH_REGISTERS);
 }
 
 static void SetBlend(const RdrState *st)
 {
-	// RDR_BLEND_OPAQUE/ALPHA/ADD/MEM -> fixed-function blends.
-	// TODO: map to the Xenos blend states (the DKR backend's blendAlpha /
-	// blendNone are the shape to copy).
-	(void)st;
+	// RDR_BLEND_OPAQUE/ALPHA/ADD/MEM -> the DKR backend's blend states.
+	// xsdk_gpu_set_target turns blending off, so set it on every draw;
+	// the cache only skips a repeat of the same mode within a frame.
+	int mode = st->blend_mode;
+	if (mode == s_x.lastBlend)
+		return;
+	s_x.lastBlend = mode;
+	switch (mode) {
+	case RDR_BLEND_ALPHA:
+		xsdk_gpu_set_blend(&s_x.blendAlpha);
+		break;
+	case RDR_BLEND_ADD:
+		xsdk_gpu_set_blend(&s_x.blendAdd);
+		break;
+	case RDR_BLEND_MEM:
+		xsdk_gpu_set_blend(&s_x.colorNone);
+		break;
+	case RDR_BLEND_OPAQUE:
+	default:
+		xsdk_gpu_set_blend(&s_x.blendOff);
+		break;
+	}
 }
 
 static void DrawTrianglesInternal(const RdrState *st, const RdrVtx *v, int n)
@@ -299,10 +354,26 @@ static void DrawTrianglesInternal(const RdrState *st, const RdrVtx *v, int n)
 	xsdk_gpu_invalidate(iaddr, ibytes);
 	if (st->tile[0].tex != 0) {
 		auto it = s_x.textures.find(st->tile[0].tex);
-		if (it != s_x.textures.end())
-			xsdk_gpu_set_texture(0, &it->second.texture, &it->second.sampler);
+		if (it != s_x.textures.end()) {
+			if (it->second.samplerFilter != st->filter)
+				ApplySampler(it->second, st->filter);
+			xsdk_gpu_set_texture(RCP_FRAG_SAMPLER_0_0, &it->second.texture, &it->second.sampler);
+		}
+	}
+	if (st->tile[1].tex != 0) {
+		auto it = s_x.textures.find(st->tile[1].tex);
+		if (it != s_x.textures.end()) {
+			if (it->second.samplerFilter != st->filter)
+				ApplySampler(it->second, st->filter);
+			xsdk_gpu_set_texture(RCP_FRAG_SAMPLER_0_1, &it->second.texture, &it->second.sampler);
+		}
 	}
 	xsdk_gpu_set_shaders(&s_x.vertex, &s_x.pixel);
+	// The generated header says to set a shader's literals after each
+	// xsdk_gpu_set_shaders; PushState (above) already set the push
+	// constants, the literals are the shaders' own compile-time values.
+	xsdk_built_shader_set_literals(&rcp_vert);
+	xsdk_built_shader_set_literals(&rcp_frag);
 	xsdk_gpu_set_vertices(0, vaddr, vbytes);
 	xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, iaddr, (uint32_t)n, false);
 }
@@ -368,18 +439,71 @@ void tgr360_video_present(void)
 // --- rdr.h ------------------------------------------------------------------------
 int rdr_init(void)
 {
-	s_x.pool = (uint8_t *)malloc(kPoolBytes);
-	s_x.vertexRing = (uint8_t *)malloc(kVertexRingBytes);
+	// The display is open by now (host_window_open runs before the
+	// first graphics task, which is what calls rdr_init). In --headless
+	// the window never opens and there is no GPU to load shaders on:
+	// decline, and the game runs on without drawing, as rdr_null does.
+	if (!s_x.open && !s_x.headless)
+		return 0;
+	// GPU memory for the pools when the GPU is open (DKR's pools and
+	// vertex rings are xsdk_gpu_alloc; malloc is only the fallback).
+	s_x.pool = (uint8_t *)xsdk_gpu_alloc(kPoolBytes);
+	s_x.vertexRing = (uint8_t *)xsdk_gpu_alloc(kVertexRingBytes);
+	if (!s_x.pool)
+		s_x.pool = (uint8_t *)malloc(kPoolBytes);
+	if (!s_x.vertexRing)
+		s_x.vertexRing = (uint8_t *)malloc(kVertexRingBytes);
 	if (!s_x.pool || !s_x.vertexRing)
 		return 0;
-	// Built shaders (tgr360_shaders.h, generated by build_shaders.py).
-	// TODO: confirm the generated symbol names/shapes against
-	// ${XSDK_ROOT}/tools/build_shaders.py (DKR used fast3d_vert etc.).
-	s_x.vertex = rcp_vert;
-	s_x.pixel = rcp_frag;
-	s_x.uiVertex = ui_vert;
-	s_x.uiPixel = ui_frag;
-	xsdk_log_write("tgr360: rdr_xenos init (ESQUELETO: combiner ciclo 1 apenas)");
+	// Shaders: load the built containers and patch the vertex shaders'
+	// fetches for the vertex layouts (DKR's XenosInit shape). TgrVtx is
+	// pos float4 @0, st float2 @16, rgba float4 @24 (stride 40);
+	// UiVertex is pos float2 @0, uv float2 @8, colour ubyte4 @16.
+	NTSTATUS s = xsdk_shader_load(&s_x.vertex, rcp_vert.container, rcp_vert.container_bytes);
+	if (NT_SUCCESS(s)) {
+		const uint32_t stride = sizeof(TgrVtx);
+		static const XsdkVertexElement layout[] = {
+			{ .usage = XSDK_USAGE_POSITION, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .stream = 0, .offset_bytes = 0 },
+			{ .usage = XSDK_USAGE_TEXCOORD, .usage_index = 0, .format = XSDK_VERTEX_FLOAT2, .stream = 0, .offset_bytes = 16 },
+			{ .usage = XSDK_USAGE_COLOR, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .stream = 0, .offset_bytes = 24 },
+		};
+		s = xsdk_shader_set_vertex_layout(&s_x.vertex, layout, 3, &stride);
+	}
+	if (NT_SUCCESS(s))
+		s = xsdk_shader_load(&s_x.pixel, rcp_frag.container, rcp_frag.container_bytes);
+	if (NT_SUCCESS(s))
+		s = xsdk_shader_load(&s_x.uiVertex, ui_vert.container, ui_vert.container_bytes);
+	if (NT_SUCCESS(s)) {
+		const uint32_t stride = sizeof(UiVertex);
+		static const XsdkVertexElement layout[] = {
+			{ .usage = XSDK_USAGE_POSITION, .usage_index = 0, .format = XSDK_VERTEX_FLOAT2, .stream = 0, .offset_bytes = 0 },
+			{ .usage = XSDK_USAGE_TEXCOORD, .usage_index = 0, .format = XSDK_VERTEX_FLOAT2, .stream = 0, .offset_bytes = 8 },
+			{ .usage = XSDK_USAGE_COLOR, .usage_index = 0, .format = XSDK_VERTEX_UBYTE4N, .stream = 0, .offset_bytes = 16 },
+		};
+		s = xsdk_shader_set_vertex_layout(&s_x.uiVertex, layout, 3, &stride);
+	}
+	if (NT_SUCCESS(s))
+		s = xsdk_shader_load(&s_x.uiPixel, ui_frag.container, ui_frag.container_bytes);
+	if (!NT_SUCCESS(s)) {
+		xsdk_log_write("tgr360: loading shaders failed: 0x%08X", (unsigned)s);
+		return 0;
+	}
+	// Blend states (DKR's XenosInit shape).
+	const XsdkBlend off = { XSDK_BLEND_ONE, XSDK_BLEND_ZERO, XSDK_BLEND_OP_ADD, XSDK_BLEND_ONE, XSDK_BLEND_ZERO,
+				XSDK_BLEND_OP_ADD, XSDK_WRITE_ALL, false };
+	const XsdkBlend alpha = { XSDK_BLEND_SRC_ALPHA, XSDK_BLEND_ONE_MINUS_SRC_ALPHA, XSDK_BLEND_OP_ADD,
+				  XSDK_BLEND_SRC_ALPHA, XSDK_BLEND_ONE_MINUS_SRC_ALPHA, XSDK_BLEND_OP_ADD,
+				  XSDK_WRITE_ALL, false };
+	const XsdkBlend add = { XSDK_BLEND_SRC_ALPHA, XSDK_BLEND_ONE, XSDK_BLEND_OP_ADD,
+				XSDK_BLEND_SRC_ALPHA, XSDK_BLEND_ONE, XSDK_BLEND_OP_ADD,
+				XSDK_WRITE_ALL, false };
+	XsdkBlend none = off;
+	none.write_mask = 0;
+	xsdk_gpu_blend_state(&s_x.blendOff, &off);
+	xsdk_gpu_blend_state(&s_x.blendAlpha, &alpha);
+	xsdk_gpu_blend_state(&s_x.blendAdd, &add);
+	xsdk_gpu_blend_state(&s_x.colorNone, &none);
+	xsdk_log_write("tgr360: rdr_xenos init (combiner ciclo 1 apenas)");
 	return 1;
 }
 
@@ -398,6 +522,13 @@ void rdr_frame_begin(float fb_w, float fb_h)
 	s_x.fbW = (uint32_t)fb_w;
 	s_x.fbH = (uint32_t)fb_h;
 	s_x.vertexRingUsed = 0;
+	if (s_x.open || s_x.headless) {
+		// The eDRAM target for this frame (DKR's XenosStartFrame);
+		// set_target also turns blending off, so SetBlend re-applies
+		// the mode on the first draw (lastBlend reset).
+		xsdk_gpu_set_target(s_x.width, s_x.height);
+		s_x.lastBlend = -1;
+	}
 	xsdk_gpu_set_viewport((float)s_x.vpX - 0.5f, (float)s_x.vpY - 0.5f, (float)s_x.vpW,
 			      (float)s_x.vpH, 0.0f, 1.0f);
 	xsdk_gpu_set_scissor(s_x.vpX, s_x.vpY, s_x.vpW, s_x.vpH);
@@ -478,10 +609,32 @@ void rdr_vi(uint32_t ctrl)
 void rdr_frame_end(void)
 {
 	unsigned long long t0 = tgr360_tb();
-	tgr360_menu_render(); // stub in v0
-	// TODO: resolve the eDRAM target into the front buffer and present
-	// (the DKR end_frame does this; the call sequence is xsdk-specific
-	// and is the next thing to lift from gfx_xenos.cpp).
+	if (!s_x.gpuHung) {
+		tgr360_menu_render(); // stub in v0
+		// Resolve the eDRAM target into a front buffer and present it
+		// (DKR's XenosEndFrame). Headless (Xenia without a display):
+		// the picture goes nowhere.
+		if (s_x.open && !s_x.headless) {
+			uint32_t address = 0;
+			if (NT_SUCCESS(xsdk_present_begin(&address, 5000))) {
+				xsdk_gpu_resolve(address, s_x.width, s_x.height, 0xFF000000);
+				xsdk_present_end();
+			} else {
+				xsdk_log_write("tgr360: no front buffer came free");
+				xsdk_gpu_resolve(xsdk_present_buffer_address(0), s_x.width, s_x.height, 0xFF000000);
+			}
+		}
+		// The vertex ring is a single ring, reused from frame_begin:
+		// wait for this frame's GPU work before the next frame
+		// overwrites it (DKR keeps two rings and waits on the older
+		// fence; one ring and a wait each frame is the simple
+		// correct shape). A timeout means the GPU is hung: stop
+		// drawing rather than stalling two seconds every frame.
+		if (!NT_SUCCESS(xsdk_gpu_wait(xsdk_gpu_fence(), 2000))) {
+			xsdk_log_write("tgr360: a espera pela GPU estourou o tempo");
+			s_x.gpuHung = true;
+		}
+	}
 	tgr360_prof_add(TGR360_PROF_ENDFRAME, tgr360_tb() - t0);
 	tgr360_prof_frame();
 }

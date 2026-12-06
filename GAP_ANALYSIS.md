@@ -134,13 +134,16 @@ renderer). O CMake daqui converte o `link.sh` para o xsdk:
 - `romdata.bin` **não** é embutido: o `.S` com `.incbin` do `assets.py`
   é para o assembler do PC — no xsdk usa-se `ROMDATA=file`.
 
-**Gap do build (verificar antes do primeiro build real):** o `build.sh`
+**Gap do build (verificado na auditoria de 2026-12-06):** o `build.sh`
 do brally gera arquivos com `tools/globals.py` (`gen/tgr_syms.c`,
-`gen/arena.s`, `gen/tgr_region.h`, wrappers de TUs que detêm símbolos).
-O `build.sh` daqui roda o `globals.py` no PC antes do CMake. Falta
-confirmar se o `arena.s` gerado monta com o assembler do xsdk-gcc —
-se não montar, a alternativa é gerar a arena por outro caminho. Está
-marcado como TODO no `build.sh`.
+`gen/arena.s`, `gen/tgr_region.h`). Dois erros foram achados e corrigidos
+nessa auditoria: (1) o `globals.py` escreve em `OUT/gen/` e o `build.sh`
+procurava em `OUT/` — um nível errado, o build morreria ali mesmo com o
+libclang instalado; (2) o CMake não incluía o `arena.s` no build — sem
+ele os `D_80XXXXXX` não têm definição e o link falha. O `arena.s` gerado
+foi testado: monta (GAS, `.type`/`.size`/`.space`/aliases) e o
+`tgr_syms.c` gerado compila; o `globals.py` roda e produz 847 símbolos
+na arena, 68 nativos, 544 levantados em 4845 runs.
 
 ## 3. O maior trabalho: o renderizador
 
@@ -198,12 +201,15 @@ em software e entrega ao renderer só o trabalho do RDP:
 ### 3.3 O que o esqueleto faz hoje no vídeo
 
 - `rdr_init` / `rdr_window`: abre GPU + display (ou headless no Xenia).
-- `rdr_texture`: upload RGBA8 para o pool de texturas Xenos.
+- `rdr_texture`: upload RGBA8 para o pool de texturas Xenos (descritor
+  preenchido por `xsdk_texture_init` + `xsdk_texture_attach`, como o DKR).
 - `rdr_triangles` / `rdr_rect`: convertem vértices e chamam o desenho
   com a **variante padrão** do shader; quando o combiner foge do
   mapeado, registra `tgr360: combiner não mapeado` no log e desenha
   mesmo assim (cores erradas, mas sem crash — para o bring-up).
-- `rdr_frame_end`: resolve para o front buffer e apresenta.
+- `rdr_frame_begin` abre o alvo eDRAM (`xsdk_gpu_set_target`);
+  `rdr_frame_end` resolve para o front buffer e apresenta, e espera a
+  GPU antes do próximo quadro reutilizar o anel de vértices.
 - `rdr_covers() = 0`: o `rcp.c` faz o próprio fill de cobertura.
 - `rdr_frame_pixels() = NULL`: `rdr_presents() = 1`, o renderer
   apresenta sozinho (screenshots por readback ficam para depois).

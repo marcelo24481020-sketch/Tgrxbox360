@@ -25,11 +25,35 @@ if [ ! -d "$BR/.git" ]; then
 	git -C "$BR" apply "$ROOT/patches/brally-xsdk.patch"
 fi
 # The generated tables (tools/globals.py): symbol table, arena, region header.
-# TODO: confirmar se o arena.s gerado monta com o assembler do xsdk-gcc.
-# Se não montar, gerar a arena por outro caminho antes de culpar o resto.
-GEN="$WORK/brally-gen"
+# globals.py writes its files under OUT/gen/ (tgr_syms.c, arena.s,
+# tgr_region.h) and its reports under OUT/ (globals.txt, ...), exactly as
+# the brally link.sh expects them (OUT/gen/tgr_syms.c). GEN below is that
+# OUT/gen directory — the one CMake gets as BRALLY_GEN. An earlier version
+# passed OUT=$WORK/brally-gen and then looked for $WORK/brally-gen/tgr_syms.c,
+# one level too high: the files are in $WORK/brally-gen/gen/, so the build
+# would have died here even with libclang installed.
+GEN_OUT="$WORK/brally-gen"
+GEN="$GEN_OUT/gen"
+# globals.py reads the native TU layouts with libclang and a --sysroot: its
+# default is the Steam Runtime SDK staged by brally's
+# tools/toolchains/linux/setup.sh (1.2 GB), which is not in this repo. The
+# host's own headers are in /, so point the sysroot there when the default
+# is missing (the GitHub workflow exports LINUX_SYSROOT=/ as well).
+if [ -z "${LINUX_SYSROOT:-}" ] && [ ! -d "$BR/tools/toolchains/linux/sysroot" ]; then
+	export LINUX_SYSROOT=/
+fi
 if [ ! -f "$GEN/tgr_syms.c" ]; then
-	(cd "$BR" && OUT="$GEN" TGR_REGION=usa python3 ports/tgrally/tools/globals.py)
+	mkdir -p "$GEN"
+	(cd "$BR" && OUT="$GEN_OUT" TGR_REGION=usa python3 ports/tgrally/tools/globals.py 2>&1 | tee "$GEN/globals.log")
+	# globals.py reports layout failures in globals.txt but still exits 0,
+	# so check its summary line: a build with no symbols lifted (or a
+	# libclang that cannot parse the mips target) would link but the game
+	# would start with no data in place. Fail loudly here instead.
+	if grep -q "Traceback" "$GEN/globals.log" || grep -q " 0 symbols in the arena" "$GEN/globals.log" \
+		|| grep -q "lifted in 0 runs" "$GEN/globals.log"; then
+		echo "build: globals.py produced no usable tables — see $GEN/globals.log and $GEN_OUT/globals.txt" >&2
+		exit 1
+	fi
 fi
 [ -f "$GEN/tgr_syms.c" ] && [ -f "$GEN/arena.s" ] && [ -f "$GEN/tgr_region.h" ] \
 	|| { echo "build: globals.py did not produce gen/ (tgr_syms.c, arena.s, tgr_region.h)" >&2; exit 1; }

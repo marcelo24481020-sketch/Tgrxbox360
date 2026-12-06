@@ -11,7 +11,7 @@
 # O núcleo do jogo vem do brally (a lista de fontes é a do link.sh dele);
 # a camada 360 é src/*.c* daqui. Sem launcher, sem WebGPU/OpenGL, sem menu.
 cmake_minimum_required(VERSION 3.24)
-project(TGR360 VERSION 0.1.0 LANGUAGES C CXX)
+project(TGR360 VERSION 0.1.0 LANGUAGES C CXX ASM)
 
 if(NOT XSDK)
 	message(FATAL_ERROR "Configure with -DCMAKE_TOOLCHAIN_FILE=<tgr360>/platform/xbox360/cmake/tgr-xsdk.cmake")
@@ -26,6 +26,14 @@ if(NOT EXISTS "${BRALLY_GEN}/tgr_syms.c")
 endif()
 if(NOT EXISTS "${BRALLY_GEN}/tgr_region.h")
 	message(FATAL_ERROR "missing ${BRALLY_GEN}/tgr_region.h — run build.sh first (globals.py)")
+endif()
+# The arena: tgr_rdram (8 MB) and every data symbol as an alias into it.
+# Without this file the core's D_80XXXXXX names have no definition and the
+# link fails with hundreds of undefined references (globals.py writes it,
+# link.sh assembles it on the PC build; here CMake assembles it with the
+# xsdk assembler — see LANGUAGES ASM above).
+if(NOT EXISTS "${BRALLY_GEN}/arena.s")
+	message(FATAL_ERROR "missing ${BRALLY_GEN}/arena.s — run build.sh first (globals.py)")
 endif()
 set(BRALLY "${BRALLY_DIR}")
 set(TGR "${BRALLY}/ports/tgrally")
@@ -50,13 +58,24 @@ target_link_libraries(tgr_sysroot INTERFACE "${XSDK_SYSROOT}/lib/libSDL2.a" "${X
 
 # --- the game (the decompilation) ---------------------------------------------------------------
 # Same set build.sh compiles: every TU under ports/tgrally/src.
-# TODO: TUs that own data symbols compile through wrappers in ${BRALLY_GEN}/own
-# (tools/globals.py); the glob below is the v0 simplification — the first real
-# build will say which TUs need their wrapper instead of the plain file.
+# The core TUs are compiled exactly as the brally build.sh compiles them:
+# TGR_CORE + tgr_os.h/tgr_core.h/tgr_libc.h/tgr_region.h forced in
+# (build.sh's CFLAGS). The platform files get only what the brally link.sh
+# gives them (PFLAGS: TGR_REGION_USA + tgr_region.h forced in) — they
+# include what else they need themselves, and on the PC build they do NOT
+# get TGR_CORE (whose tgr_libc.h renames sprintf to the game's own
+# tgr_sprintf). The 360 files get none of the game's forced headers.
 file(GLOB_RECURSE CORE_SOURCES "${TGR}/src/*.c")
+set_source_files_properties(${CORE_SOURCES} PROPERTIES
+	COMPILE_DEFINITIONS TGR_CORE
+	COMPILE_OPTIONS
+		"-include${TGR}/platform/include/tgr_os.h"
+		"-include${TGR}/platform/include/tgr_core.h"
+		"-include${TGR}/platform/include/tgr_libc.h"
+		"-include${BRALLY_GEN}/tgr_region.h")
 
 # --- the platform layer, as the brally link.sh lists it ------------------------------------------
-set(PLATFORM_SOURCES
+set(PLATFORM_C_SOURCES
 	"${TGR}/platform/os/addr.c" "${TGR}/platform/os/romdata.c" "${TGR}/platform/os/lift.c"
 	"${TGR}/platform/os/thread.c" "${TGR}/platform/os/checkrun.c" "${TGR}/platform/os/io.c"
 	"${TGR}/platform/os/si.c" "${TGR}/platform/os/main.c" "${TGR}/platform/os/trace.c"
@@ -66,6 +85,11 @@ set(PLATFORM_SOURCES
 	"${TGR}/platform/libc/xprintf.c" "${TGR}/platform/libc/bstring.c"
 	"${BRALLY}/ports/brally/platform/render/brr_png.c"
 	"${BRALLY_GEN}/tgr_syms.c")
+set(PLATFORM_SOURCES ${PLATFORM_C_SOURCES} "${BRALLY_GEN}/arena.s")
+# tgr_region.h forced in, as the link.sh PFLAGS do. The arena is assembly,
+# not C: it gets no -include (gas would choke on it).
+set_source_files_properties(${PLATFORM_C_SOURCES} PROPERTIES
+	COMPILE_OPTIONS "-include${BRALLY_GEN}/tgr_region.h")
 # main() is the app's: the 360 build owns main(), the game is tgr_main().
 # (link.sh does the same with HOST=lib: -Dmain=tgr_main.)
 set_source_files_properties("${TGR}/platform/os/main.c" PROPERTIES COMPILE_DEFINITIONS main=tgr_main)
@@ -100,15 +124,11 @@ target_include_directories(tgr360 PRIVATE
 	"${X360}/src")
 target_compile_options(tgr360 PRIVATE
 	-fno-strict-aliasing -fwrapv -fno-common -w
-	$<$<COMPILE_LANGUAGE:C>:-include${TGR}/platform/include/tgr_os.h>
-	$<$<COMPILE_LANGUAGE:C>:-include${TGR}/platform/include/tgr_core.h>
-	$<$<COMPILE_LANGUAGE:C>:-include${TGR}/platform/include/tgr_libc.h>
-	$<$<COMPILE_LANGUAGE:C>:-include${BRALLY_GEN}/tgr_region.h>
 	$<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
 	$<$<COMPILE_LANGUAGE:C>:-Werror=int-to-pointer-cast> $<$<COMPILE_LANGUAGE:C>:-Werror=pointer-to-int-cast>
 	-Werror=return-type)
 target_compile_definitions(tgr360 PRIVATE
-	TGR_CORE TGR_REGION_USA=1 TGR360=1)
+	TGR_REGION_USA=1 TGR360=1)
 target_link_libraries(tgr360 PRIVATE tgr_sysroot)
 target_link_options(tgr360 PRIVATE
 	-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=pthread_create)
