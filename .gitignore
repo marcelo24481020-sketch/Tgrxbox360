@@ -1,0 +1,11 @@
+# tgr360: nunca commitar o jogo, os dados dele nem o executável.
+*.xex
+*.z64
+*.n64
+*.v64
+*.zip
+romdata.bin
+romdata.sha1
+build/
+*-work/
+tgr360-game/

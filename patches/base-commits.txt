@@ -1,0 +1,5 @@
+# Commits inspecionados para o esqueleto tgr360 (2026-12-03).
+# O build.sh fixa o brally neste commit; o dkr360 é só referência.
+brally 5cb549dfa42069e058305f9859983f44463c173b
+dkr360 e4e786361de33d7408fa3d8911d8c3ff19bb7b5c
+# goldenballoon: não usado pelo tgr360 (o núcleo é o brally, não o Golden Balloon)

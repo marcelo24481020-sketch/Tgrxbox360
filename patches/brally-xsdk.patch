@@ -1,0 +1,49 @@
+# brally-xsdk.patch — o patch do brally para o Xbox 360.
+#
+# STATUS: esqueleto. Só o hunk 1 é real e foi verificado (aplica com
+# `git apply --check` no commit de patches/base-commits.txt). Todo o resto
+# desta seção é TODO documentado — não há hunks inventados aqui.
+#
+# REGRA: o decomp nunca muda para um port. O patch só mexe na camada de
+# plataforma (ports/tgrally/platform) e nunca em src/tgrally (o jogo).
+#
+# ---------------------------------------------------------------------------
+# HUNK 1 (real): o app do 360 é dono do main().
+# Igual ao DKR (mdkr64_headless_main): o link.sh do brally já faz isso com
+# HOST=lib (-Dmain=tgr_main); este hunk faz o mesmo quando __XSDK__ está
+# definido, para o build CMake não depender do link.sh.
+# ---------------------------------------------------------------------------
+--- a/ports/tgrally/platform/os/main.c
++++ b/ports/tgrally/platform/os/main.c
+@@ -37,7 +37,11 @@ static void usage(void)
+     exit(2);
+ }
+ 
++#ifdef __XSDK__
++int tgr_main(int argc, char **argv)
++#else
+ int main(int argc, char **argv)
++#endif
+ {
+     int i;
+     for (i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--headless")) g_tgr.headless = 1;
+# ---------------------------------------------------------------------------
+# TODO (sem hunk ainda — só depois de auditar, com build do PC como referência):
+#
+# HUNK 2 — big-endian: portas do rcp.c/mixer.c que fazem swap incondicional
+# de dados da ROM precisam de gate em TGR_HOST_BIG_ENDIAN (definido em
+# platform/xbox360/compat/include/tgr_xsdk_prelude.h quando o alvo é BE).
+# Candidatos já mapeados: a TMEM do rcp.c (palavras trocadas nas linhas
+# ímpares), o anel de saída do mixer.c (16 KB, estéreo 16-bit, big-endian)
+# e as leituras rd32() do gfx.c. NÃO trocar nada às cegas: no Xenon o dado
+# já é big-endian, então um swap feito para host little-endian vira
+# double-swap. Ver GAP_ANALYSIS.md, seção 4.
+#
+# HUNK 3 — endereço/mapa: se algum código do port assumir que ponteiros do
+# jogo cabem em 32 bits de um jeito que colide com a imagem em 0x82000000,
+# o ajuste vai aqui (mesma classe de problema do dkr_resolve no DKR).
+#
+# HUNK 4 — romdata: NENHUM. O modo ROMDATA=file já existe no brally
+# (os/romdata.c) e é o que o tgr360 usa; não precisa de patch.
+# ---------------------------------------------------------------------------
